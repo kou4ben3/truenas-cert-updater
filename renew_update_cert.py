@@ -3,9 +3,11 @@
 from __future__ import annotations
 import re
 import datetime
+import http.client
 import ipaddress
 import os
 import pathlib
+import secrets
 import ssl
 import time
 from dataclasses import dataclass
@@ -14,6 +16,9 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import docker
+from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import hashes, serialization
 import websocket
 import yaml
 import json
@@ -27,6 +32,8 @@ RESTART_TIMEOUT = 60.0
 RESTART_DELAY = 3
 RESTART_GRACE_SECONDS = RESTART_DELAY + 1
 RECONNECT_INTERVAL = 3.0
+DEFAULT_MIN_VALIDITY_DAYS = 65
+TAILSCALE_TIMEOUT = 180
 
 
 @dataclass(frozen=True)
@@ -37,6 +44,11 @@ class Config:
     tailscale_container_name_pattern: str
     certificate_name_prefix: str = "tailscale-ui"
     verify_ssl: bool = False
+    min_validity_days: int = DEFAULT_MIN_VALIDITY_DAYS
+
+    def __post_init__(self) -> None:
+        if type(self.min_validity_days) is not int or self.min_validity_days <= 0:
+            raise ValueError("min_validity_days must be a positive integer.")
 
 
 def load_config(config_path: str | Path) -> Config:
@@ -65,6 +77,7 @@ def load_config(config_path: str | Path) -> Config:
         tailscale_container_name_pattern=raw.get("tailscale_container_name_pattern", "tailscale"),
         certificate_name_prefix=raw.get("certificate_name_prefix", "tailscale-ui"),
         verify_ssl=bool(raw.get("verify_ssl", False)),
+        min_validity_days=raw.get("min_validity_days", DEFAULT_MIN_VALIDITY_DAYS),
     )
 
 
@@ -230,18 +243,37 @@ class TrueNASClient:
         except Exception:
             raise APIError("Unable to verify the certificate served by the restarted UI.") from None
 
+    def wait_for_disconnect(self, deadline: float) -> None:
+        """Plain WS has no new TLS leaf to prove the old server stopped."""
+        try:
+            while (remaining := deadline - time.monotonic()) > 0:
+                self._socket.settimeout(remaining)
+                opcode, _ = self._socket.recv_data(control_frame=True)
+                if opcode == websocket.ABNF.OPCODE_CLOSE:
+                    return
+        except (websocket.WebSocketConnectionClosedException, ConnectionError):
+            return
+        except (websocket.WebSocketTimeoutException, TimeoutError):
+            pass
+        raise APIError("UI did not disconnect after restart; the previous certificate was retained.")
 
-def get_ui_certificate_id(client: TrueNASClient, *, timeout: float = CALL_TIMEOUT) -> int | None:
+
+def get_ui_settings(client: TrueNASClient, *, timeout: float = CALL_TIMEOUT) -> tuple[int | None, int]:
+    """Return the selected ID and HTTPS port, preserving the public port for WSS proxies."""
     settings = client.call("system.general.config", timeout=timeout)
     if not isinstance(settings, dict) or "ui_certificate" not in settings:
         raise APIError("TrueNAS returned invalid UI certificate settings.")
+    endpoint = urlsplit(client.url)
+    https_port = (endpoint.port or 443) if endpoint.scheme == "wss" else settings.get("ui_httpsport")
+    if type(https_port) is not int or not 1 <= https_port <= 65535:
+        raise APIError("Cannot verify the UI without a valid TrueNAS HTTPS port.")
     certificate = settings["ui_certificate"]
     if certificate is None:
-        return None
+        return None, https_port
     cert_id = certificate.get("id") if isinstance(certificate, dict) else certificate
     if type(cert_id) is not int or cert_id <= 0:
         raise APIError("TrueNAS returned an invalid UI certificate ID.")
-    return cert_id
+    return cert_id, https_port
 
 
 def find_tailscale_container(client: docker.DockerClient, name_pattern: str) -> docker.models.containers.Container:
@@ -265,60 +297,63 @@ def find_tailscale_container(client: docker.DockerClient, name_pattern: str) -> 
 def generate_tailscale_cert(
     container: docker.models.containers.Container,
     hostname: str,
+    min_validity_days: int = DEFAULT_MIN_VALIDITY_DAYS,
 ) -> tuple[str, str]:
     """
     Create the certificate inside the container, then read the generated files
     back into Python strings. Always clean up the temp directory afterward.
     """
-    tmp_dir = f"/tmp/tailscale-cert-{os.getpid()}"
-    cert_path = f"{tmp_dir}/{hostname}.crt"
-    key_path = f"{tmp_dir}/{hostname}.key"
+    tmp_dir = f"/tmp/tailscale-cert-{secrets.token_hex(12)}"
+    cert_path = f"{tmp_dir}/cert.pem"
+    key_path = f"{tmp_dir}/key.pem"
 
     try:
+        # Pass the hostname as an argument, never as shell code. Bound the CLI
+        # inside the container because Docker exec can wait indefinitely.
         create_command = [
-            "sh",
-            "-lc",
-            (
-                "set -e; "
-                f"mkdir -p '{tmp_dir}'; "
-                f"cd '{tmp_dir}'; "
-                f"tailscale cert --cert-file '{cert_path}' "
-                f"--key-file '{key_path}' '{hostname}'"
-            ),
+            "sh", "-c",
+            f'umask 077; mkdir {tmp_dir} && exec "$@"',
+            "sh", "timeout", "-s", "KILL", str(TAILSCALE_TIMEOUT),
+            "tailscale", "cert", f"--min-validity={min_validity_days * 24}h",
+            "--cert-file", cert_path, "--key-file", key_path, hostname,
         ]
         exit_code, _ = container.exec_run(create_command, stdout=True, stderr=True)
 
+        if exit_code in (124, 137):
+            raise APIError("tailscale cert timed out or was killed; the request was not retried.")
         if exit_code != 0:
-            raise APIError("tailscale cert failed; check the Tailscale container logs.")
+            raise APIError("tailscale cert failed; check timeout, --min-validity support and container logs.")
 
-        read_cert_command = ["sh", "-lc", f"cat '{cert_path}'"]
-        read_key_command = ["sh", "-lc", f"cat '{key_path}'"]
+        read_cert_command = ["cat", cert_path]
+        read_key_command = ["cat", key_path]
 
         cert_exit_code, cert_output = container.exec_run(read_cert_command, stdout=True, stderr=True)
         key_exit_code, key_output = container.exec_run(read_key_command, stdout=True, stderr=True)
-
-        cert_text = cert_output.decode("utf-8", errors="replace") if isinstance(cert_output, (bytes, bytearray)) else str(cert_output)
-        key_text = key_output.decode("utf-8", errors="replace") if isinstance(key_output, (bytes, bytearray)) else str(key_output)
 
         if cert_exit_code != 0:
             raise APIError("Failed to read the generated certificate file.")
         if key_exit_code != 0:
             raise APIError("Failed to read the generated private key file.")
 
-        return cert_text, key_text
+        return cert_output.decode("ascii"), key_output.decode("ascii")
     finally:
-        cleanup_command = ["sh", "-lc", f"rm -rf '{tmp_dir}'"]
-        container.exec_run(cleanup_command, stdout=True, stderr=True)
+        cleanup_status, _ = container.exec_run(["rm", "-rf", tmp_dir])
+        if cleanup_status != 0:
+            raise APIError("Failed to remove temporary Tailscale certificate files.")
 
 
-def get_certificate_by_name(
+def find_certificate(
     client: TrueNASClient,
-    cert_name: str,
+    field: str,
+    value: str | int,
 ) -> dict[str, Any] | None:
-    certificates = client.call("certificate.query", [["name", "=", cert_name]])
+    certificates = client.call("certificate.query", [[field, "=", value]])
     if not isinstance(certificates, list) or any(not isinstance(cert, dict) for cert in certificates):
         raise APIError("TrueNAS returned an invalid certificate list.")
-    return next((cert for cert in certificates if cert.get("name") == cert_name), None)
+    matches = [cert for cert in certificates if cert.get(field) == value]
+    if len(matches) > 1:
+        raise APIError("TrueNAS returned ambiguous certificate records.")
+    return matches[0] if matches else None
 
 
 def create_certificate(
@@ -339,30 +374,137 @@ def create_certificate(
     return result
 
 
-def certificate_der(certificate: str) -> bytes:
-    """Compare only the leaf, even when TrueNAS returns a full PEM chain."""
+def certificate_leaf(certificate: str) -> x509.Certificate:
+    """Only the first certificate identifies the leaf in a PEM chain."""
+    if not isinstance(certificate, str):
+        raise APIError("Missing PEM certificate.")
     try:
-        leaf = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", certificate, re.DOTALL)
-        if leaf is None:
+        return x509.load_pem_x509_certificate(certificate.encode("ascii"))
+    except ValueError:
+        raise APIError("Invalid PEM certificate.") from None
+
+
+def matches_hostname(leaf: x509.Certificate, hostname: str) -> bool:
+    try:
+        names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        return False
+    return any(name.lower() == hostname.lower() for name in names.get_values_for_type(x509.DNSName))
+
+
+def validate_candidate(config: Config, certificate: str, private_key: str) -> x509.Certificate:
+    leaf = certificate_leaf(certificate)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if leaf.not_valid_before_utc > now or leaf.not_valid_after_utc <= now:
+        raise APIError("Tailscale certificate is not currently valid.")
+    if leaf.not_valid_after_utc - now < datetime.timedelta(days=config.min_validity_days):
+        raise APIError("Tailscale certificate has less than min_validity_days remaining.")
+    if not matches_hostname(leaf, config.hostname):
+        raise APIError("Tailscale certificate DNS names do not include the configured hostname.")
+    try:
+        key = serialization.load_pem_private_key(private_key.encode("ascii"), password=None)
+        public_format = (serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        if key.public_key().public_bytes(*public_format) != leaf.public_key().public_bytes(*public_format):
             raise ValueError
-        return ssl.PEM_cert_to_DER_cert(leaf.group())
-    except (ValueError, TypeError):
-        raise APIError("The selected certificate does not contain a valid PEM certificate.") from None
+    except (ValueError, TypeError, UnsupportedAlgorithm):
+        raise APIError("Tailscale private key is invalid or does not match the certificate.") from None
+    return leaf
+
+
+def import_or_reuse_certificate(
+    client: TrueNASClient, cert_name: str, certificate: str, private_key: str, candidate: x509.Certificate,
+) -> int:
+    record = find_certificate(client, "name", cert_name)
+    if record is not None and certificate_leaf(record.get("certificate")) != candidate:
+        cert_name += "-" + candidate.fingerprint(hashes.SHA256()).hex()[:12]
+        record = find_certificate(client, "name", cert_name)
+    if record is None:
+        logger.info("Creating certificate in TrueNAS: %s", cert_name)
+        record = create_certificate(client, cert_name, certificate, private_key)
+
+    cert_id = record.get("id")
+    if type(cert_id) is not int or cert_id <= 0:
+        raise APIError("TrueNAS returned an invalid certificate ID after import or lookup.")
+    if record.get("name") != cert_name or certificate_leaf(record.get("certificate")) != candidate:
+        raise APIError("TrueNAS certificate record does not match the requested name and leaf.")
+    stored = find_certificate(client, "id", cert_id)
+    if stored is None or certificate_leaf(stored.get("certificate")) != candidate:
+        raise APIError("Stored certificate does not match the validated Tailscale leaf.")
+    return cert_id
+
+
+def ui_page_ready(config: Config, expected_der: bytes, https_port: int, deadline: float) -> bool:
+    """Verify the leaf and complete UI page over HTTPS, even for loopback WS sessions."""
+    endpoint = urlsplit(websocket_url(config.api_base_url))
+    prefix = endpoint.path.rsplit("/api/", 1)[0] if endpoint.scheme == "wss" else ""
+    timeout = min(5.0, deadline - time.monotonic())
+    if timeout <= 0:
+        return False
+    if config.verify_ssl:
+        bundle = os.environ.get("WEBSOCKET_CLIENT_CA_BUNDLE")
+        if bundle and os.path.isdir(bundle):
+            context = ssl.create_default_context(capath=bundle)
+        else:
+            context = ssl.create_default_context(cafile=bundle or None)
+    else:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection(endpoint.hostname, https_port, timeout=timeout, context=context)
+    try:
+        connection.connect()
+        if connection.sock.getpeercert(binary_form=True) != expected_der:
+            return False
+        socket = connection.sock
+        socket.settimeout(min(timeout, max(0, deadline - time.monotonic())))
+        connection.request("GET", prefix + "/ui/", headers={"Cache-Control": "no-cache"})
+        with connection.getresponse() as response:
+            if response.status != 200 or response.headers.get_content_type() != "text/html":
+                return False
+            # A close-delimited body cannot distinguish a complete page from a dropped connection.
+            declared_length = response.length
+            if not response.chunked and declared_length is None:
+                return False
+            # read1() can return EOF before Content-Length. For chunked bodies it
+            # consumes the final chunk or raises IncompleteRead on premature EOF.
+            page = bytearray()
+            while not response.isclosed():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                socket.settimeout(min(timeout, remaining))
+                chunk = response.read1(8192)
+                if not chunk:
+                    break
+                page.extend(chunk)
+                if len(page) > 128 * 1024:
+                    return False
+            return (time.monotonic() < deadline
+                    and (response.chunked or len(page) == declared_length)
+                    and b"<ix-root" in page and b"</ix-root>" in page and b"</html>" in page)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
 
 
 def reconnect_after_restart(
     config: Config,
     cert_id: int,
-    expected_der: bytes | None,
+    expected_der: bytes,
+    deadline: float,
 ) -> TrueNASClient:
-    deadline = time.monotonic() + RESTART_TIMEOUT
-    time.sleep(min(RESTART_GRACE_SECONDS, RESTART_TIMEOUT))
+    time.sleep(min(RESTART_GRACE_SECONDS, max(0, deadline - time.monotonic())))
     while time.monotonic() < deadline:
         client = TrueNASClient(config)
         try:
             client.connect(timeout=min(10.0, deadline - time.monotonic()))
-            active_id = get_ui_certificate_id(client, timeout=max(0, deadline - time.monotonic()))
-            if active_id == cert_id and (expected_der is None or client.peer_certificate() == expected_der):
+            active_id, https_port = get_ui_settings(client, timeout=max(0, deadline - time.monotonic()))
+            if (active_id == cert_id
+                    and (client.url.startswith("ws://") or client.peer_certificate() == expected_der)
+                    and client.call("system.state", timeout=deadline - time.monotonic()) == "READY"
+                    and ui_page_ready(config, expected_der, https_port, deadline)):
+                logger.info("UI restart verified. TrueNAS is ready and the UI page is responding.")
                 return client
         except TransportError:
             # Only reconnection and read-only verification are retried.
@@ -401,38 +543,52 @@ def renew_certificate(config: Config) -> None:
     cert_name = f"{config.certificate_name_prefix}-{datetime.datetime.now().strftime('%Y%m%d')}"
     logger.info("Checking TrueNAS WebSocket connectivity...")
     with TrueNASClient(config) as client:
-        client.call("system.state")
+        if client.call("system.state") != "READY":
+            raise APIError("TrueNAS is not ready for certificate renewal.")
 
         docker_client = docker.from_env()
         try:
             container = find_tailscale_container(docker_client, config.tailscale_container_name_pattern)
             logger.info("Using Tailscale container: %s", container.name)
             logger.info("Generating certificate via tailscale cert...")
-            certificate, private_key = generate_tailscale_cert(container, config.hostname)
+            certificate, private_key = generate_tailscale_cert(container, config.hostname, config.min_validity_days)
         finally:
             docker_client.close()
 
-        previous_ui_cert_id = get_ui_certificate_id(client)
-        cert_record = get_certificate_by_name(client, cert_name)
-        if cert_record is not None:
-            logger.info("Reusing existing certificate: %s", cert_name)
-        else:
-            logger.info("Creating certificate in TrueNAS: %s", cert_name)
-            cert_record = create_certificate(client, cert_name, certificate, private_key)
+        candidate = validate_candidate(config, certificate, private_key)
+        logger.info("Candidate SHA-256=%s expires=%s", candidate.fingerprint(hashes.SHA256()).hex(),
+                    candidate.not_valid_after_utc.isoformat())
+        expected_der = candidate.public_bytes(serialization.Encoding.DER)
+        previous_ui_cert_id, https_port = get_ui_settings(client)
+        if previous_ui_cert_id is not None:
+            previous = find_certificate(client, "id", previous_ui_cert_id)
+            if previous is None:
+                raise APIError("Unable to find the selected UI certificate.")
+            active = certificate_leaf(previous.get("certificate"))
+            if client.url.startswith("wss://") and client.peer_certificate() != active.public_bytes(serialization.Encoding.DER):
+                raise APIError("The UI is not serving the selected certificate; inspect before retrying.")
+            if active == candidate:
+                if not ui_page_ready(config, expected_der, https_port, time.monotonic() + CALL_TIMEOUT):
+                    raise APIError("Unable to verify the selected certificate and UI page over HTTPS.")
+                logger.info("Validated certificate is already active. No changes needed.")
+                return
+            # A long-lived default certificate for another host should not prevent first setup.
+            if matches_hostname(active, config.hostname) and candidate.not_valid_after_utc <= active.not_valid_after_utc:
+                raise APIError("Tailscale certificate does not extend the selected certificate's expiry.")
 
-        cert_id = cert_record.get("id")
-        if type(cert_id) is not int or cert_id <= 0:
-            raise APIError("TrueNAS returned an invalid certificate ID after import or lookup.")
-        expected_der = None
-        if client.url.startswith("wss://"):
-            expected_der = certificate_der(cert_record.get("certificate"))
+        cert_id = import_or_reuse_certificate(client, cert_name, certificate, private_key, candidate)
+        if cert_id == previous_ui_cert_id or get_ui_settings(client) != (previous_ui_cert_id, https_port):
+            raise APIError("UI settings changed during renewal; inspect before retrying.")
 
         logger.info("Setting UI certificate to id=%s", cert_id)
         client.call("system.general.update", {"ui_certificate": cert_id})
         logger.info("Restarting TrueNAS UI...")
         client.call("system.general.ui_restart", RESTART_DELAY)
+        deadline = time.monotonic() + RESTART_TIMEOUT
+        if client.url.startswith("ws://"):
+            client.wait_for_disconnect(deadline)
 
-    client = reconnect_after_restart(config, cert_id, expected_der)
+    client = reconnect_after_restart(config, cert_id, expected_der, deadline)
     try:
         if previous_ui_cert_id and previous_ui_cert_id != cert_id:
             try:
