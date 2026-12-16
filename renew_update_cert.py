@@ -258,17 +258,22 @@ class TrueNASClient:
         raise APIError("UI did not disconnect after restart; the previous certificate was retained.")
 
 
-def get_ui_certificate_id(client: TrueNASClient, *, timeout: float = CALL_TIMEOUT) -> int | None:
+def get_ui_settings(client: TrueNASClient, *, timeout: float = CALL_TIMEOUT) -> tuple[int | None, int]:
+    """Return the selected ID and HTTPS port, preserving the public port for WSS proxies."""
     settings = client.call("system.general.config", timeout=timeout)
     if not isinstance(settings, dict) or "ui_certificate" not in settings:
         raise APIError("TrueNAS returned invalid UI certificate settings.")
+    endpoint = urlsplit(client.url)
+    https_port = (endpoint.port or 443) if endpoint.scheme == "wss" else settings.get("ui_httpsport")
+    if type(https_port) is not int or not 1 <= https_port <= 65535:
+        raise APIError("Cannot verify the UI without a valid TrueNAS HTTPS port.")
     certificate = settings["ui_certificate"]
     if certificate is None:
-        return None
+        return None, https_port
     cert_id = certificate.get("id") if isinstance(certificate, dict) else certificate
     if type(cert_id) is not int or cert_id <= 0:
         raise APIError("TrueNAS returned an invalid UI certificate ID.")
-    return cert_id
+    return cert_id, https_port
 
 
 def find_tailscale_container(client: docker.DockerClient, name_pattern: str) -> docker.models.containers.Container:
@@ -428,47 +433,55 @@ def import_or_reuse_certificate(
     return cert_id
 
 
-def ui_page_ready(config: Config, expected_der: bytes | None, deadline: float) -> bool:
-    """Check the browser UI on a fresh connection without API credentials or redirects."""
+def ui_page_ready(config: Config, expected_der: bytes, https_port: int, deadline: float) -> bool:
+    """Verify the leaf and complete UI page over HTTPS, even for loopback WS sessions."""
     endpoint = urlsplit(websocket_url(config.api_base_url))
-    ui_path = endpoint.path.rsplit("/api/", 1)[0] + "/ui/"
+    prefix = endpoint.path.rsplit("/api/", 1)[0] if endpoint.scheme == "wss" else ""
     timeout = min(5.0, deadline - time.monotonic())
     if timeout <= 0:
         return False
-    if endpoint.scheme == "wss":
-        context = ssl.create_default_context()
-        if not config.verify_ssl:
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-        elif bundle := os.environ.get("WEBSOCKET_CLIENT_CA_BUNDLE"):
-            if os.path.isdir(bundle):
-                context.load_verify_locations(capath=bundle)
-            else:
-                context.load_verify_locations(cafile=bundle)
-        connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=timeout, context=context)
+    if config.verify_ssl:
+        bundle = os.environ.get("WEBSOCKET_CLIENT_CA_BUNDLE")
+        if bundle and os.path.isdir(bundle):
+            context = ssl.create_default_context(capath=bundle)
+        else:
+            context = ssl.create_default_context(cafile=bundle or None)
     else:
-        connection = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=timeout)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection(endpoint.hostname, https_port, timeout=timeout, context=context)
     try:
         connection.connect()
-        if expected_der is not None and connection.sock.getpeercert(binary_form=True) != expected_der:
+        if connection.sock.getpeercert(binary_form=True) != expected_der:
             return False
         socket = connection.sock
         socket.settimeout(min(timeout, max(0, deadline - time.monotonic())))
-        connection.request("GET", ui_path, headers={"Cache-Control": "no-cache"})
+        connection.request("GET", prefix + "/ui/", headers={"Cache-Control": "no-cache"})
         with connection.getresponse() as response:
             if response.status != 200 or response.headers.get_content_type() != "text/html":
                 return False
-            # A slow page must not keep extending the restart deadline.
+            # A close-delimited body cannot distinguish a complete page from a dropped connection.
+            declared_length = response.length
+            if not response.chunked and declared_length is None:
+                return False
+            # read1() can return EOF before Content-Length. For chunked bodies it
+            # consumes the final chunk or raises IncompleteRead on premature EOF.
             page = bytearray()
-            while len(page) < 128 * 1024 and (remaining := deadline - time.monotonic()) > 0:
+            while not response.isclosed():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
                 socket.settimeout(min(timeout, remaining))
                 chunk = response.read1(8192)
                 if not chunk:
                     break
                 page.extend(chunk)
-                if b"<ix-root" in page:
-                    return time.monotonic() < deadline
-            return False
+                if len(page) > 128 * 1024:
+                    return False
+            return (time.monotonic() < deadline
+                    and (response.chunked or len(page) == declared_length)
+                    and b"<ix-root" in page and b"</ix-root>" in page and b"</html>" in page)
     except (OSError, http.client.HTTPException):
         return False
     finally:
@@ -478,7 +491,7 @@ def ui_page_ready(config: Config, expected_der: bytes | None, deadline: float) -
 def reconnect_after_restart(
     config: Config,
     cert_id: int,
-    expected_der: bytes | None,
+    expected_der: bytes,
     deadline: float,
 ) -> TrueNASClient:
     time.sleep(min(RESTART_GRACE_SECONDS, max(0, deadline - time.monotonic())))
@@ -486,11 +499,11 @@ def reconnect_after_restart(
         client = TrueNASClient(config)
         try:
             client.connect(timeout=min(10.0, deadline - time.monotonic()))
-            active_id = get_ui_certificate_id(client, timeout=max(0, deadline - time.monotonic()))
+            active_id, https_port = get_ui_settings(client, timeout=max(0, deadline - time.monotonic()))
             if (active_id == cert_id
-                    and (expected_der is None or client.peer_certificate() == expected_der)
+                    and (client.url.startswith("ws://") or client.peer_certificate() == expected_der)
                     and client.call("system.state", timeout=deadline - time.monotonic()) == "READY"
-                    and ui_page_ready(config, expected_der, deadline)):
+                    and ui_page_ready(config, expected_der, https_port, deadline)):
                 logger.info("UI restart verified. TrueNAS is ready and the UI page is responding.")
                 return client
         except TransportError:
@@ -545,18 +558,18 @@ def renew_certificate(config: Config) -> None:
         candidate = validate_candidate(config, certificate, private_key)
         logger.info("Candidate SHA-256=%s expires=%s", candidate.fingerprint(hashes.SHA256()).hex(),
                     candidate.not_valid_after_utc.isoformat())
-        expected_der = candidate.public_bytes(serialization.Encoding.DER) if client.url.startswith("wss://") else None
-        previous_ui_cert_id = get_ui_certificate_id(client)
+        expected_der = candidate.public_bytes(serialization.Encoding.DER)
+        previous_ui_cert_id, https_port = get_ui_settings(client)
         if previous_ui_cert_id is not None:
             previous = find_certificate(client, "id", previous_ui_cert_id)
             if previous is None:
                 raise APIError("Unable to find the selected UI certificate.")
             active = certificate_leaf(previous.get("certificate"))
-            if expected_der is not None and client.peer_certificate() != active.public_bytes(serialization.Encoding.DER):
+            if client.url.startswith("wss://") and client.peer_certificate() != active.public_bytes(serialization.Encoding.DER):
                 raise APIError("The UI is not serving the selected certificate; inspect before retrying.")
             if active == candidate:
-                if not ui_page_ready(config, expected_der, time.monotonic() + CALL_TIMEOUT):
-                    raise APIError("The selected certificate is active but the UI page could not be verified.")
+                if not ui_page_ready(config, expected_der, https_port, time.monotonic() + CALL_TIMEOUT):
+                    raise APIError("Unable to verify the selected certificate and UI page over HTTPS.")
                 logger.info("Validated certificate is already active. No changes needed.")
                 return
             # A long-lived default certificate for another host should not prevent first setup.
@@ -564,15 +577,15 @@ def renew_certificate(config: Config) -> None:
                 raise APIError("Tailscale certificate does not extend the selected certificate's expiry.")
 
         cert_id = import_or_reuse_certificate(client, cert_name, certificate, private_key, candidate)
-        if cert_id == previous_ui_cert_id or get_ui_certificate_id(client) != previous_ui_cert_id:
-            raise APIError("UI certificate selection changed during renewal; inspect before retrying.")
+        if cert_id == previous_ui_cert_id or get_ui_settings(client) != (previous_ui_cert_id, https_port):
+            raise APIError("UI settings changed during renewal; inspect before retrying.")
 
         logger.info("Setting UI certificate to id=%s", cert_id)
         client.call("system.general.update", {"ui_certificate": cert_id})
         logger.info("Restarting TrueNAS UI...")
         client.call("system.general.ui_restart", RESTART_DELAY)
         deadline = time.monotonic() + RESTART_TIMEOUT
-        if expected_der is None:
+        if client.url.startswith("ws://"):
             client.wait_for_disconnect(deadline)
 
     client = reconnect_after_restart(config, cert_id, expected_der, deadline)

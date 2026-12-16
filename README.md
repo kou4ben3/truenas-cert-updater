@@ -144,11 +144,19 @@ the same filename with `.yaml`, `.yml`, then `.json`, as in the previous version
   1. the new certificate has been set,
   2. TrueNAS acknowledges the restart request,
   3. a fresh authenticated connection reports `READY` and the intended certificate ID, and
-  4. a separate GET of `/ui/` returns HTTP 200 and the TrueNAS HTML page.
-- Over TLS both new connections must serve the validated leaf. On plain loopback WS,
-  the updater must first observe the old connection close because there is no TLS
-  leaf to compare. An already active certificate also gets a UI page check without
-  a restart. The page check verifies the HTML shell and does not execute JavaScript.
+  4. a fresh HTTPS connection serves the validated leaf and returns the complete
+     TrueNAS UI page with HTTP 200.
+- A repeat run checks the same HTTPS leaf and page before reporting that the
+  selected certificate is already active. A failed restart can leave the new ID
+  selected while HTTPS still serves the old leaf. In that case inspect the UI
+  before retrying. The updater leaves both records in place.
+- For plain loopback WS the updater still waits for the old session to disconnect.
+  It checks HTTPS directly on the same loopback host at the `ui_httpsport` returned
+  by TrueNAS, using `/ui/`. A missing or invalid port stops the run. There is no
+  HTTP fallback. WSS connections must also serve the validated leaf.
+- The probe reads up to 128 KiB of HTML and requires the full declared content
+  length or a completed chunked response. It checks the UI shell including its
+  closing tags. It does not execute JavaScript.
 - Restart recovery is bounded to 60 seconds. Failed imports, activation, or restart
   verification stop the script with a nonzero exit status and retain the old certificate
   record. This does not automatically roll back an already-applied UI setting.
@@ -165,7 +173,7 @@ the same filename with `.yaml`, `.yml`, then `.json`, as in the previous version
 - When using a TLS-terminating reverse proxy, its served certificate must match the
   selected TrueNAS UI certificate for restart verification to succeed. Otherwise,
   the script retains the old certificate and reports verification failure.
-- A proxy must serve the UI under the same prefix as the API. For example,
+- A WSS proxy must serve the UI under the same prefix as the API. For example,
   `/nas/api/current` is checked alongside `/nas/ui/`. The page request sends no
   API key, follows no redirects and expects the TrueNAS `<ix-root>` element.
 - API changes in future TrueNAS releases may require updates. In particular,

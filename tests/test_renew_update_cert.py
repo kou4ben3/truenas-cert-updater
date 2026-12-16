@@ -54,11 +54,21 @@ STALE = certificate_pair(days_left=14)
 FRESH = certificate_pair()
 
 
+def server_context(pair):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "pair.pem"
+        path.write_text("".join(pair))
+        context.load_cert_chain(path)
+    return context
+
+
 class MockTrueNAS:
     """A real local WebSocket endpoint with a small TrueNAS state machine."""
 
-    def __init__(self, tls=None, legacy=False):
+    def __init__(self, tls=None, legacy=False, ui_tls=None):
         self.tls = tls
+        self.ui_tls = ui_tls
         self.records = {9: {"id": 9, "name": "previous", "certificate": STALE[0]}}
         self.import_override = None
         self.stored_override = None
@@ -83,16 +93,31 @@ class MockTrueNAS:
         self.ui_status = 200
         self.fail_first_ui_request = False
         self.ui_html = "<html><body><ix-root></ix-root></body></html>"
+        self.chunked = False
+        self.truncate = False
+        self.close_delimited = False
         self.ui_requests = []
 
     def serve_ui(self, connection, request):
-        if request.path != "/proxy/ui/":
+        if request.path not in ("/proxy/ui/", "/ui/"):
             return None
         self.ui_requests.append(request)
         status = 503 if self.fail_first_ui_request and len(self.ui_requests) == 1 else self.ui_status
         response = connection.respond(status, self.ui_html)
         del response.headers["Content-Type"]
         response.headers["Content-Type"] = "text/html; charset=utf-8"
+        if self.close_delimited:
+            del response.headers["Content-Length"]
+        elif self.chunked:
+            del response.headers["Content-Length"]
+            response.headers["Transfer-Encoding"] = "chunked"
+            response.body = f"{len(response.body):x}\r\n".encode() + response.body + b"\r\n"
+            if not self.truncate:
+                response.body += b"0\r\n\r\n"
+        elif self.truncate:
+            # Leave all the HTML markers intact but close before the advertised length.
+            del response.headers["Content-Length"]
+            response.headers["Content-Length"] = str(len(response.body) + 100)
         return response
 
     def handler(self, ws):
@@ -134,7 +159,8 @@ class MockTrueNAS:
                     if method == "system.state":
                         result = "READY" if connection == 1 else self.restart_state
                     elif method == "system.general.config":
-                        result = {"ui_certificate": {"id": self.active_id} if self.active_id else None}
+                        result = {"ui_certificate": {"id": self.active_id} if self.active_id else None,
+                                  "ui_httpsport": self.https_port}
                     elif method == "certificate.query":
                         field, operator, value = params[0][0]
                         assert field in ("id", "name") and operator == "="
@@ -194,9 +220,19 @@ class MockTrueNAS:
         self.thread.start()
         port = self.server.socket.getsockname()[1]
         self.url = f"{'https' if self.tls else 'http'}://127.0.0.1:{port}/proxy/api/v2.0"
+        self.https_port = port
+        if not self.tls:
+            self.https_server = serve(self.handler, "127.0.0.1", 0, ssl=self.ui_tls or server_context(FRESH),
+                                      process_request=self.serve_ui, close_timeout=0.1, logger=quiet_logger)
+            self.https_port = self.https_server.socket.getsockname()[1]
+            self.https_thread = threading.Thread(target=self.https_server.serve_forever, daemon=True)
+            self.https_thread.start()
         return self
 
     def __exit__(self, *args):
+        if not self.tls:
+            self.https_server.shutdown()
+            self.https_thread.join(timeout=3)
         self.server.shutdown()
         self.thread.join(timeout=3)
         if self.errors:
@@ -537,6 +573,60 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn("certificate.delete", server.methods())
             self.assertEqual(server.methods().count("system.general.ui_restart"), 1)
 
+    def test_loopback_rejects_stale_https_after_restart_and_on_repeat(self):
+        with MockTrueNAS(ui_tls=server_context(STALE)) as server:
+            with self.assertRaisesRegex(app.APIError, "retained"):
+                self.run_workflow(server)
+            self.assertEqual(server.active_id, 7)
+            self.assertIn(9, server.records)
+            self.assertNotIn("certificate.delete", server.methods())
+            server.calls.clear()
+            with self.assertRaisesRegex(app.APIError, "UI page"):
+                self.run_workflow(server)
+            self.assert_no_mutations(server)
+            self.assertEqual(server.ui_requests, [])
+
+    def test_loopback_requires_https_port_before_mutating(self):
+        with MockTrueNAS() as server:
+            server.https_port = None
+            with self.assertRaisesRegex(app.APIError, "HTTPS port"):
+                self.run_workflow(server)
+            self.assert_no_mutations(server)
+
+    def test_loopback_after_unacknowledged_restart_must_verify_https(self):
+        with MockTrueNAS(ui_tls=server_context(STALE)) as server:
+            server.drop = "system.general.ui_restart"
+            with self.assertRaises(app.TransportError):
+                self.run_workflow(server)
+            server.calls.clear()
+            with self.assertRaisesRegex(app.APIError, "UI page"):
+                self.run_workflow(server)
+            self.assert_no_mutations(server)
+            self.assertIn(9, server.records)
+
+    def test_incomplete_ui_body_blocks_cleanup_and_repeat_success(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked), MockTrueNAS() as server:
+                server.chunked = chunked
+                server.truncate = True
+                with self.assertRaisesRegex(app.APIError, "retained"):
+                    self.run_workflow(server)
+                self.assertNotIn("certificate.delete", server.methods())
+                self.assertIn(9, server.records)
+                self.assertTrue(server.ui_requests)
+                server.calls.clear()
+                with self.assertRaisesRegex(app.APIError, "UI page"):
+                    self.run_workflow(server)
+                self.assert_no_mutations(server)
+
+    def test_complete_chunked_ui_allows_cleanup(self):
+        with MockTrueNAS() as server:
+            server.chunked = True
+            server.ui_html = server.ui_html.replace("</body>", " " * 16000 + "</body>")
+            self.run_workflow(server)
+            self.assertEqual(server.methods().count("certificate.delete"), 1)
+            self.assertEqual(server.ui_requests[0].path, "/ui/")
+
     def test_restart_requires_ready_system_and_working_ui(self):
         for field, value in [("restart_state", "BOOTING"), ("ui_status", 503),
                              ("ui_status", 302), ("ui_html", "<html>proxy error</html>")]:
@@ -616,19 +706,17 @@ class TLSTests(unittest.TestCase):
         with MockTrueNAS(tls=self.tls) as server:
             deadline = time.monotonic() + 5
             with patch.dict(os.environ, {"WEBSOCKET_CLIENT_CA_BUNDLE": ""}):
-                self.assertFalse(app.ui_page_ready(config(server.url, True), self.der, deadline))
-            self.assertFalse(app.ui_page_ready(config(server.url), ssl.PEM_cert_to_DER_cert(STALE[0]), deadline))
+                self.assertFalse(app.ui_page_ready(config(server.url, True), self.der, server.https_port, deadline))
+            stale_der = ssl.PEM_cert_to_DER_cert(STALE[0])
+            self.assertFalse(app.ui_page_ready(config(server.url), stale_der, server.https_port, deadline))
             self.assertEqual(server.ui_requests, [])
             with patch.dict(os.environ, {"WEBSOCKET_CLIENT_CA_BUNDLE": str(self.cert_path)}):
-                self.assertTrue(app.ui_page_ready(config(server.url, True), self.der, deadline))
+                self.assertTrue(app.ui_page_ready(config(server.url, True), self.der, server.https_port, deadline))
             self.assertEqual(len(server.ui_requests), 1)
             self.assertNotIn(SECRET, str(server.ui_requests[0].headers))
 
     def test_tls_workflow_matches_candidate_despite_different_chain(self):
-        old_cert = Path(self.temp.name) / "old.pem"
-        old_cert.write_text(STALE[0] + STALE[1])
-        initial_tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        initial_tls.load_cert_chain(old_cert)
+        initial_tls = server_context(STALE)
 
         def serve_selected_leaf(socket, hostname, context):
             if server.active_id == 7:
@@ -645,10 +733,21 @@ class TLSTests(unittest.TestCase):
             self.assertEqual(server.methods(), ["auth.login_with_api_key", "system.state",
                                                 "system.general.config", "certificate.query"])
             self.assertEqual(len(server.ui_requests), 2)
+            self.assertTrue(all(request.path == "/proxy/ui/" for request in server.ui_requests))
             server.ui_status = 503
             with self.assertRaisesRegex(app.APIError, "UI page"):
                 self.run_workflow(server)
             self.assertNotIn("system.general.ui_restart", server.methods())
+
+    def test_https_rejects_incomplete_or_unbounded_pages(self):
+        with MockTrueNAS(tls=self.tls) as server:
+            for field, value in [("truncate", True), ("close_delimited", True),
+                                 ("ui_html", "<html><ix-root>"),
+                                 ("ui_html", server.ui_html + " " * (128 * 1024))]:
+                with self.subTest(field=field), patch.object(server, field, value):
+                    self.assertFalse(app.ui_page_ready(config(server.url), self.der, server.https_port,
+                                                       time.monotonic() + 5))
+            self.assertEqual(len(server.ui_requests), 4)
 
     def test_tls_mismatch_prevents_cleanup(self):
         with MockTrueNAS(tls=self.tls) as server:
