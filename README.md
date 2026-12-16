@@ -16,8 +16,8 @@ The script will:
 4. Import the certificate or reuse a matching TrueNAS record.
 5. Set the new certificate as the TrueNAS UI certificate.
 6. Restart the TrueNAS UI to apply the change.
-7. Reconnect, verify the selected certificate (and the served certificate over TLS),
-   then delete the previously active UI certificate.
+7. Reconnect, verify the certificate and load the TrueNAS UI page before deleting
+   the previously active UI certificate.
 
 ## Requirements
 
@@ -142,9 +142,13 @@ the same filename with `.yaml`, `.yml`, then `.json`, as in the previous version
   have a 60-second deadline.
 - The old UI certificate is deleted only after:
   1. the new certificate has been set,
-  2. the TrueNAS UI restart has been acknowledged, and
-  3. a fresh connection confirms the selected certificate and, for TLS connections,
-     the certificate actually served by that endpoint.
+  2. TrueNAS acknowledges the restart request,
+  3. a fresh authenticated connection reports `READY` and the intended certificate ID, and
+  4. a separate GET of `/ui/` returns HTTP 200 and the TrueNAS HTML page.
+- Over TLS both new connections must serve the validated leaf. On plain loopback WS,
+  the updater must first observe the old connection close because there is no TLS
+  leaf to compare. An already active certificate also gets a UI page check without
+  a restart. The page check verifies the HTML shell and does not execute JavaScript.
 - Restart recovery is bounded to 60 seconds. Failed imports, activation, or restart
   verification stop the script with a nonzero exit status and retain the old certificate
   record. This does not automatically roll back an already-applied UI setting.
@@ -161,6 +165,9 @@ the same filename with `.yaml`, `.yml`, then `.json`, as in the previous version
 - When using a TLS-terminating reverse proxy, its served certificate must match the
   selected TrueNAS UI certificate for restart verification to succeed. Otherwise,
   the script retains the old certificate and reports verification failure.
+- A proxy must serve the UI under the same prefix as the API. For example,
+  `/nas/api/current` is checked alongside `/nas/ui/`. The page request sends no
+  API key, follows no redirects and expects the TrueNAS `<ix-root>` element.
 - API changes in future TrueNAS releases may require updates. In particular,
   TrueNAS documents removal of `auth.login_with_api_key` in version 27; this script
   preserves existing key-only configuration using that method.

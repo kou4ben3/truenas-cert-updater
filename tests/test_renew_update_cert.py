@@ -78,6 +78,22 @@ class MockTrueNAS:
         self.malformed = None
         self.notices = False
         self.drop_first_reconnect = False
+        self.restart_disconnect = True
+        self.restart_state = "READY"
+        self.ui_status = 200
+        self.fail_first_ui_request = False
+        self.ui_html = "<html><body><ix-root></ix-root></body></html>"
+        self.ui_requests = []
+
+    def serve_ui(self, connection, request):
+        if request.path != "/proxy/ui/":
+            return None
+        self.ui_requests.append(request)
+        status = 503 if self.fail_first_ui_request and len(self.ui_requests) == 1 else self.ui_status
+        response = connection.respond(status, self.ui_html)
+        del response.headers["Content-Type"]
+        response.headers["Content-Type"] = "text/html; charset=utf-8"
+        return response
 
     def handler(self, ws):
         self.connections += 1
@@ -116,7 +132,7 @@ class MockTrueNAS:
                 else:
                     assert authenticated, "Method sent before authentication"
                     if method == "system.state":
-                        result = "READY"
+                        result = "READY" if connection == 1 else self.restart_state
                     elif method == "system.general.config":
                         result = {"ui_certificate": {"id": self.active_id} if self.active_id else None}
                     elif method == "certificate.query":
@@ -160,7 +176,7 @@ class MockTrueNAS:
                     ws.send(json.dumps({"jsonrpc": "2.0", "method": "collection_update", "params": {}}))
                     ws.send(json.dumps({"jsonrpc": "2.0", "id": -99, "result": "unrelated"}))
                 ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
-                if method == "system.general.ui_restart":
+                if method == "system.general.ui_restart" and self.restart_disconnect:
                     # Restart acknowledgement followed by the nginx disconnect.
                     ws.close()
                     return
@@ -173,7 +189,7 @@ class MockTrueNAS:
         quiet_logger = logging.getLogger("mock-truenas")
         quiet_logger.disabled = True
         self.server = serve(self.handler, "127.0.0.1", 0, ssl=self.tls,
-                            close_timeout=0.1, logger=quiet_logger)
+                            process_request=self.serve_ui, close_timeout=0.1, logger=quiet_logger)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         port = self.server.socket.getsockname()[1]
@@ -513,6 +529,37 @@ class WorkflowTests(unittest.TestCase):
                 self.run_workflow(server)
             self.assertNotIn("certificate.delete", server.methods())
 
+    def test_restart_ack_is_insufficient_when_old_plain_connection_survives(self):
+        with MockTrueNAS() as server:
+            server.restart_disconnect = False
+            with self.assertRaisesRegex(app.APIError, "retained"):
+                self.run_workflow(server)
+            self.assertNotIn("certificate.delete", server.methods())
+            self.assertEqual(server.methods().count("system.general.ui_restart"), 1)
+
+    def test_restart_requires_ready_system_and_working_ui(self):
+        for field, value in [("restart_state", "BOOTING"), ("ui_status", 503),
+                             ("ui_status", 302), ("ui_html", "<html>proxy error</html>")]:
+            with self.subTest(field=field, value=value), MockTrueNAS() as server:
+                setattr(server, field, value)
+                with self.assertLogs(app.logger, level="INFO") as logs, self.assertRaisesRegex(app.APIError, "retained"):
+                    self.run_workflow(server)
+                self.assertNotIn("Done.", str(logs.output))
+                self.assertNotIn("certificate.delete", server.methods())
+                self.assertEqual(server.methods().count("system.general.ui_restart"), 1)
+
+    def test_restart_waits_for_ui_page_before_cleanup(self):
+        with MockTrueNAS() as server:
+            server.fail_first_ui_request = True
+            with self.assertLogs(app.logger, level="INFO") as logs:
+                self.run_workflow(server)
+            self.assertEqual(len(server.ui_requests), 2)
+            self.assertNotIn("Authorization", server.ui_requests[0].headers)
+            output = "\n".join(logs.output)
+            self.assertLess(output.index("UI restart verified"), output.index("Deleting previous"))
+            self.assertEqual(server.methods().count("system.general.ui_restart"), 1)
+            self.assertEqual(server.methods().count("certificate.delete"), 1)
+
     def test_transient_restart_disconnect_reconnects_without_replaying_mutations(self):
         with MockTrueNAS() as server:
             server.drop_first_reconnect = True
@@ -565,6 +612,18 @@ class TLSTests(unittest.TestCase):
                 app.TrueNASClient(config(server.url, True)).connect()
             self.assertEqual(server.calls, [])
 
+    def test_ui_probe_checks_trust_and_leaf_before_sending_http(self):
+        with MockTrueNAS(tls=self.tls) as server:
+            deadline = time.monotonic() + 5
+            with patch.dict(os.environ, {"WEBSOCKET_CLIENT_CA_BUNDLE": ""}):
+                self.assertFalse(app.ui_page_ready(config(server.url, True), self.der, deadline))
+            self.assertFalse(app.ui_page_ready(config(server.url), ssl.PEM_cert_to_DER_cert(STALE[0]), deadline))
+            self.assertEqual(server.ui_requests, [])
+            with patch.dict(os.environ, {"WEBSOCKET_CLIENT_CA_BUNDLE": str(self.cert_path)}):
+                self.assertTrue(app.ui_page_ready(config(server.url, True), self.der, deadline))
+            self.assertEqual(len(server.ui_requests), 1)
+            self.assertNotIn(SECRET, str(server.ui_requests[0].headers))
+
     def test_tls_workflow_matches_candidate_despite_different_chain(self):
         old_cert = Path(self.temp.name) / "old.pem"
         old_cert.write_text(STALE[0] + STALE[1])
@@ -585,6 +644,11 @@ class TLSTests(unittest.TestCase):
             self.run_workflow(server)
             self.assertEqual(server.methods(), ["auth.login_with_api_key", "system.state",
                                                 "system.general.config", "certificate.query"])
+            self.assertEqual(len(server.ui_requests), 2)
+            server.ui_status = 503
+            with self.assertRaisesRegex(app.APIError, "UI page"):
+                self.run_workflow(server)
+            self.assertNotIn("system.general.ui_restart", server.methods())
 
     def test_tls_mismatch_prevents_cleanup(self):
         with MockTrueNAS(tls=self.tls) as server:
